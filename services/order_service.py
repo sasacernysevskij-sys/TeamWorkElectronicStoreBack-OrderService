@@ -1,92 +1,110 @@
 from datetime import datetime, timedelta
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 
-from models.cart_item import CartItem
-from models.product import Product
 from models.order import Order
 from models.order_item import OrderItem
-from models.user import User
-from config import SMTP_HOST, SMTP_PORT, SMTP_EMAIL, SMTP_PASSWORD
+
+from services.cart_client import get_my_cart, clear_my_cart
+from services.product_client import get_product, decrease_stock
 
 
 class OrderService:
+    def send_order_email(self, user_id, order_id, total_price, items):
+        """
+        Заглушка под email.
+        Реальную отправку тимлид писал, что сделает потом.
+        """
+        print(
+            f"Email placeholder: user_id={user_id}, "
+            f"order_id={order_id}, total_price={total_price}"
+        )
 
-    def send_order_email(self, db, user_id, order_id, total_price, items):
-        """Отправляет письмо с подтверждением заказа"""
-        user = db.query(User).filter(User.id == user_id).first()
-        if not user:
-            return
+    def _extract_cart_items(self, cart_response):
+        """
+        Поддерживает разные варианты ответа CartFavoriteService:
+        {"items": [...]}
+        {"cart": [...]}
+        {"cart_items": [...]}
+        [...]
+        """
 
-        items_text = ""
-        for item in items:
-            items_text += f"- {item['name']}: {item['quantity']} x {item['price']}₴ = {item['subtotal']}₴\n"
+        if isinstance(cart_response, list):
+            return cart_response
 
-        msg = MIMEMultipart()
-        msg["Subject"] = f"Замовлення №{order_id} оформлено"
-        msg["From"] = SMTP_EMAIL
-        msg["To"] = user.email
+        if not isinstance(cart_response, dict):
+            return []
 
-        body = f"""Дякуємо за замовлення!
+        if isinstance(cart_response.get("items"), list):
+            return cart_response["items"]
 
-Номер замовлення: #{order_id}
-Сума: {total_price}₴
+        if isinstance(cart_response.get("cart"), list):
+            return cart_response["cart"]
 
-Товари:
-{items_text}
+        if isinstance(cart_response.get("cart_items"), list):
+            return cart_response["cart_items"]
 
-Статус: new
-Очікуйте повідомлення про відправку.
+        return []
 
-З повагою, M·TAC Shop
-"""
-        msg.attach(MIMEText(body, "plain", "utf-8"))
+    def create_order(self, db, user_id, token):
+        cart_response, cart_status = get_my_cart(token)
 
-        try:
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-                server.starttls()
-                server.login(SMTP_EMAIL, SMTP_PASSWORD)
-                server.sendmail(SMTP_EMAIL, user.email, msg.as_string())
-            print(f"Письмо отправлено на {user.email}")
-        except Exception as e:
-            print(f"Ошибка отправки письма: {e}")
+        if cart_status != 200:
+            return {
+                "detail": "Не удалось получить корзину",
+                "cart_service_response": cart_response
+            }, cart_status
 
-    def create_order(self, db, user_id):
-        cart_items = db.query(CartItem).filter(CartItem.user_id == user_id).all()
+        cart_items = self._extract_cart_items(cart_response)
 
         if len(cart_items) == 0:
-            return {
-                "detail": "Корзина пустая"
-            }, 400
+            return {"detail": "Корзина пустая"}, 400
 
         try:
             total_price = 0
             products_data = []
 
             for cart_item in cart_items:
-                product = db.query(Product).filter(Product.id == cart_item.product_id).first()
+                product_id = cart_item.get("product_id")
+                quantity = cart_item.get("quantity", 1)
 
-                if product is None:
+                if product_id is None:
                     return {
-                        "detail": f"Товар с id {cart_item.product_id} не найден"
-                    }, 404
-
-                if product.stock < cart_item.quantity:
-                    return {
-                        "detail": f"Недостаточно товара на складе: {product.name}"
+                        "detail": "В элементе корзины отсутствует product_id"
                     }, 400
 
-                subtotal = product.price * cart_item.quantity
+                product, product_status = get_product(product_id)
+
+                if product_status == 404:
+                    return {
+                        "detail": f"Товар с id {product_id} не найден"
+                    }, 404
+
+                if product_status != 200:
+                    return {
+                        "detail": "Не удалось получить товар из ProductService",
+                        "product_service_response": product
+                    }, product_status
+
+                stock = product.get("stock", 0)
+
+                if stock < quantity:
+                    return {
+                        "detail": f"Недостаточно товара на складе: {product.get('name')}"
+                    }, 400
+
+                price = product.get("price", 0)
+                subtotal = price * quantity
+
                 total_price += subtotal
 
                 products_data.append({
-                    "cart_item": cart_item,
-                    "product": product,
-                    "price": product.price,
-                    "quantity": cart_item.quantity,
+                    "product_id": product_id,
+                    "name": product.get("name"),
+                    "article": product.get("article"),
+                    "price": price,
+                    "quantity": quantity,
                     "subtotal": subtotal
                 })
+
             order = Order(
                 user_id=user_id,
                 status="new",
@@ -99,25 +117,33 @@ class OrderService:
             order_items_response = []
 
             for item in products_data:
-                product = item["product"]
-                cart_item = item["cart_item"]
+                stock_response, stock_status = decrease_stock(
+                    product_id=item["product_id"],
+                    quantity=item["quantity"]
+                )
+
+                if stock_status != 200:
+                    db.rollback()
+
+                    return {
+                        "detail": "Не удалось списать товар со склада",
+                        "product_id": item["product_id"],
+                        "product_service_response": stock_response
+                    }, stock_status
 
                 order_item = OrderItem(
                     order_id=order.id,
-                    product_id=product.id,
+                    product_id=item["product_id"],
                     quantity=item["quantity"],
                     price=item["price"]
                 )
 
                 db.add(order_item)
 
-                product.stock -= item["quantity"]
-
-                db.delete(cart_item)
-
                 order_items_response.append({
-                    "product_id": product.id,
-                    "name": product.name,
+                    "product_id": item["product_id"],
+                    "name": item["name"],
+                    "article": item["article"],
                     "quantity": item["quantity"],
                     "price": item["price"],
                     "subtotal": item["subtotal"]
@@ -126,9 +152,9 @@ class OrderService:
             db.commit()
             db.refresh(order)
 
-            # Отправляем письмо
+            clear_my_cart(token)
+
             self.send_order_email(
-                db=db,
                 user_id=user_id,
                 order_id=order.id,
                 total_price=total_price,
@@ -147,10 +173,12 @@ class OrderService:
                 }
             }, 201
 
-        except Exception:
+        except Exception as e:
             db.rollback()
+
             return {
-                "detail": "Ошибка при создании заказа"
+                "detail": "Ошибка при создании заказа",
+                "error": str(e)
             }, 500
 
     def get_my_orders(self, db, user_id):
@@ -159,21 +187,26 @@ class OrderService:
         result = []
 
         for order in orders:
-            order_items = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
+            order_items = db.query(OrderItem).filter(
+                OrderItem.order_id == order.id
+            ).all()
 
             items = []
 
             for order_item in order_items:
-                product = db.query(Product).filter(Product.id == order_item.product_id).first()
+                product, product_status = get_product(order_item.product_id)
 
                 product_name = None
+                article = None
 
-                if product is not None:
-                    product_name = product.name
+                if product_status == 200 and product is not None:
+                    product_name = product.get("name")
+                    article = product.get("article")
 
                 items.append({
                     "product_id": order_item.product_id,
                     "name": product_name,
+                    "article": article,
                     "quantity": order_item.quantity,
                     "price": order_item.price,
                     "subtotal": order_item.price * order_item.quantity
@@ -259,23 +292,23 @@ class OrderService:
         order = db.query(Order).filter(Order.id == order_id).first()
 
         if order is None:
-            return {
-                "detail": "Заказ не найден"
-            }, 404
+            return {"detail": "Заказ не найден"}, 404
 
-        order_items = db.query(OrderItem).filter(OrderItem.order_id == order_id).all()
+        order_items = db.query(OrderItem).filter(
+            OrderItem.order_id == order_id
+        ).all()
 
         result = []
 
         for order_item in order_items:
-            product = db.query(Product).filter(Product.id == order_item.product_id).first()
+            product, product_status = get_product(order_item.product_id)
 
             product_name = None
             article = None
 
-            if product is not None:
-                product_name = product.name
-                article = product.article
+            if product_status == 200 and product is not None:
+                product_name = product.get("name")
+                article = product.get("article")
 
             result.append({
                 "id": order_item.id,
