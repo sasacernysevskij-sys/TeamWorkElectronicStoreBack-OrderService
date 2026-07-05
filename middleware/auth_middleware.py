@@ -1,6 +1,6 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-
+# auth middleware
 from services.auth_client import get_current_user, verify_admin
 
 
